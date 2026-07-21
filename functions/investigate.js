@@ -1,126 +1,108 @@
-/* READ-ONLY data-loss investigation. Run in Cloud Shell:
- *   cd ~/ats-portal/functions && npm install && node investigate.js
- * Writes NOTHING. Dumps the full state of the affected students + any
- * orphaned/duplicate docs + their submission subcollections so we can
- * see what was lost and what's recoverable.
+/* READ-ONLY data-loss investigation v2. Run in Cloud Shell:
+ *   cd ~/ats-portal/functions && node investigate.js
+ * Writes NOTHING.
+ *
+ * v2 fixes the critical blind spot: the per-worksheet submissions live at
+ * students/{id}/assignments/{aid}/worksheetSubmissions/{wsId}, but the
+ * portal never creates the assignments/{aid} PARENT document — so a plain
+ * collection .get() misses them entirely ("nonexistent parent docs").
+ * We now use .listDocuments() which returns ALL doc refs including those,
+ * so orphaned/surviving student work is actually found.
+ *
+ * Scans EVERY student, reports anyone whose submitted work sits under an
+ * assignment id NOT in their assignments array (= array was clobbered but
+ * the answers survived, and are recoverable).
  */
 const admin = require("firebase-admin");
 admin.initializeApp({ projectId: "psm-generator" });
 const db = admin.firestore();
 
-// Names to match (case-insensitive substring on the student `name`).
-const TARGETS = ["freedland", "schaffer", "sydney", "nathan"];
+const DETAIL_MATCH = ["freeland", "freedland", "schafer", "schaffer", "sydney", "nathan"];
+const ts = (v) => { try { if (!v) return ""; if (typeof v === "string") return v; if (v.toDate) return v.toDate().toISOString(); return String(v); } catch { return String(v); } };
 
-function ts(v) {
-  try {
-    if (!v) return "";
-    if (typeof v === "string") return v;
-    if (v.toDate) return v.toDate().toISOString();
-    return String(v);
-  } catch { return String(v); }
-}
+async function scanStudent(doc) {
+  const s = doc.data() || {};
+  const arrAids = new Set((Array.isArray(s.assignments) ? s.assignments : []).map((a) => a && a.id).filter(Boolean));
 
-async function subcolReport(studentRef) {
-  const out = { legacySubmissions: [], perWs: [] };
-  // Legacy whole-PSM submissions
-  const subs = await studentRef.collection("submissions").get();
-  subs.forEach((d) => {
-    const s = d.data() || {};
-    out.legacySubmissions.push({
-      id: d.id,
-      assignmentId: s.assignmentId || null,
-      status: s.status || null,
-      responses: Array.isArray(s.responses) ? s.responses.length : 0,
-      scoreCorrect: s.scoreCorrect,
-      scoreTotal: s.scoreTotal,
-      submittedAt: ts(s.submittedAt),
-    });
-  });
-  // Per-worksheet submissions under assignments/*/worksheetSubmissions/*
-  const asgCol = await studentRef.collection("assignments").get();
-  for (const asg of asgCol.docs) {
-    const wsCol = await asg.ref.collection("worksheetSubmissions").get();
-    wsCol.forEach((d) => {
+  // listDocuments() returns refs for ALL assignment subcollection paths,
+  // including nonexistent parent docs (which .get() would skip).
+  const asgRefs = await doc.ref.collection("assignments").listDocuments();
+  const perWsByAid = {};
+  let totalWs = 0, totalAnswered = 0;
+  for (const asgRef of asgRefs) {
+    const wsSnap = await asgRef.collection("worksheetSubmissions").get();
+    if (wsSnap.empty) continue;
+    const rows = [];
+    wsSnap.forEach((d) => {
       const w = d.data() || {};
-      const answered = (Array.isArray(w.responses) ? w.responses : [])
-        .filter((r) => r && typeof r.studentAnswer === "string" && r.studentAnswer.trim() !== "").length;
-      out.perWs.push({
-        assignmentId: asg.id,
-        worksheetId: d.id,
-        status: w.status || null,
-        answeredCount: answered,
-        scoreCorrect: w.scoreCorrect,
-        scoreTotal: w.scoreTotal,
-        submittedAt: ts(w.submittedAt),
-        updatedAt: ts(w.updatedAt),
-      });
+      const answered = (Array.isArray(w.responses) ? w.responses : []).filter((r) => r && typeof r.studentAnswer === "string" && r.studentAnswer.trim() !== "").length;
+      totalWs++; totalAnswered += answered;
+      rows.push({ wsId: d.id, status: w.status || null, answered, score: `${w.scoreCorrect ?? "?"}/${w.scoreTotal ?? "?"}`, submittedAt: ts(w.submittedAt), updatedAt: ts(w.updatedAt) });
     });
+    perWsByAid[asgRef.id] = rows;
   }
-  return out;
+
+  // Legacy whole-PSM submissions
+  const legacy = [];
+  const subs = await doc.ref.collection("submissions").get();
+  subs.forEach((d) => {
+    const x = d.data() || {};
+    legacy.push({ id: d.id, aid: x.assignmentId || null, status: x.status || null, responses: Array.isArray(x.responses) ? x.responses.length : 0, score: `${x.scoreCorrect ?? "?"}/${x.scoreTotal ?? "?"}`, submittedAt: ts(x.submittedAt) });
+  });
+
+  // Orphans: work under an aid NOT in the current assignments array.
+  const orphanAids = [];
+  for (const aid of Object.keys(perWsByAid)) if (!arrAids.has(aid)) orphanAids.push(aid);
+  for (const l of legacy) if (l.aid && !arrAids.has(l.aid) && !orphanAids.includes(l.aid)) orphanAids.push(l.aid);
+
+  return { id: doc.id, name: s.name || "", email: (s.meta && s.meta.email) || "", deleted: !!s.deleted,
+    lastSyncedFromWise: (s.meta && s.meta.lastSyncedFromWise) || "", arrAids: [...arrAids],
+    perWsByAid, legacy, orphanAids, totalWs, totalAnswered };
 }
 
 (async () => {
-  console.log("=== DATABASE / PITR ===");
-  try {
-    const dbInfo = await db.listCollections();
-    console.log("top-level collections:", dbInfo.map((c) => c.id).join(", "));
-  } catch (e) { console.log("listCollections error:", e.message); }
-
-  console.log("\n=== STUDENT DOCS MATCHING TARGETS ===");
   const snap = await db.collection("students").get();
-  const matches = [];
-  snap.forEach((d) => {
-    const s = d.data() || {};
-    const name = String(s.name || "").toLowerCase();
-    if (TARGETS.some((t) => name.includes(t) || d.id.toLowerCase().includes(t))) {
-      matches.push({ id: d.id, ref: d.ref, data: s });
-    }
-  });
-  console.log(`Found ${matches.length} matching student doc(s). Total students: ${snap.size}\n`);
+  console.log(`Total students: ${snap.size}\n`);
 
-  for (const m of matches) {
-    const s = m.data;
-    const asg = Array.isArray(s.assignments) ? s.assignments : [];
-    console.log("──────────────────────────────────────────────");
-    console.log(`STUDENT DOC id=${m.id}`);
-    console.log(`  name=${JSON.stringify(s.name)}  deleted=${!!s.deleted}${s.deletedReason ? " reason=" + s.deletedReason : ""}`);
-    console.log(`  meta.email=${(s.meta && s.meta.email) || ""}  wiseUserId=${s.wiseUserId || (s.meta && s.meta.wiseUserId) || ""}  source=${(s.meta && s.meta.source) || ""}`);
-    console.log(`  dateAdded=${s.dateAdded || ""}  lastSyncedFromWise=${(s.meta && s.meta.lastSyncedFromWise) || ""}`);
-    console.log(`  assignments array: ${asg.length}`);
-    asg.forEach((a) => {
-      const ws = (a.worksheets || []).length, we = (a.welledDomain || []).length, ex = (a.practiceExams || []).length;
-      console.log(`     - aid=${a.id} date=${a.date || a.dateAssigned || "?"} preAssigned=${!!a.preAssigned} worksheets=${ws} welled=${we} exams=${ex} deleted=${!!a.deleted}`);
-    });
-    // Subcollections — the real work, may outlive the assignments array
-    const sub = await subcolReport(m.ref);
-    console.log(`  SUBCOLLECTION legacy submissions: ${sub.legacySubmissions.length}`);
-    sub.legacySubmissions.forEach((x) => console.log(`     - subId=${x.id} aid=${x.assignmentId} status=${x.status} responses=${x.responses} score=${x.scoreCorrect}/${x.scoreTotal} submittedAt=${x.submittedAt}`));
-    console.log(`  SUBCOLLECTION per-worksheet submissions: ${sub.perWs.length}`);
-    sub.perWs.forEach((x) => console.log(`     - aid=${x.assignmentId} wsId=${x.worksheetId} status=${x.status} answered=${x.answeredCount} score=${x.scoreCorrect}/${x.scoreTotal} submittedAt=${x.submittedAt} updatedAt=${x.updatedAt}`));
-    // Flag orphaned work: submission subcollections whose aid is NOT in the assignments array
-    const aidSet = new Set(asg.map((a) => a.id));
-    const orphanAids = new Set();
-    sub.perWs.forEach((x) => { if (!aidSet.has(x.assignmentId)) orphanAids.add(x.assignmentId); });
-    sub.legacySubmissions.forEach((x) => { if (x.assignmentId && !aidSet.has(x.assignmentId)) orphanAids.add(x.assignmentId); });
-    if (orphanAids.size > 0) {
-      console.log(`  ⚠️  ORPHANED WORK — submissions exist for assignment ids NOT in the assignments array: ${[...orphanAids].join(", ")}`);
-      console.log(`      (the student's answers survived; the assignment metadata was wiped from the array)`);
+  const withWork = [], withOrphans = [], detail = [];
+  for (const doc of snap.docs) {
+    const r = await scanStudent(doc);
+    if (r.totalWs > 0) withWork.push(r);
+    if (r.orphanAids.length > 0) withOrphans.push(r);
+    if (DETAIL_MATCH.some((t) => r.name.toLowerCase().includes(t) || r.id.toLowerCase().includes(t))) detail.push(r);
+  }
+
+  console.log("========== STUDENTS WITH ORPHANED WORK (array clobbered, answers survived) ==========");
+  if (withOrphans.length === 0) console.log("  (none)");
+  for (const r of withOrphans) {
+    console.log(`  ⚠️  ${r.name} [${r.id}] email=${r.email}`);
+    console.log(`      assignments array aids: ${r.arrAids.join(", ") || "(empty)"}`);
+    console.log(`      ORPHANED aids (have submissions, NOT in array): ${r.orphanAids.join(", ")}`);
+    for (const aid of r.orphanAids) {
+      (r.perWsByAid[aid] || []).forEach((w) => console.log(`         - aid=${aid} wsId=${w.wsId} status=${w.status} answered=${w.answered} score=${w.score} submittedAt=${w.submittedAt}`));
     }
   }
 
-  console.log("\n=== ALLOWLIST ENTRIES (role + studentIds link) ===");
-  const al = await db.collection("allowlist").get();
-  al.forEach((d) => {
-    const a = d.data() || {};
-    const email = d.id.toLowerCase();
-    const ids = Array.isArray(a.studentIds) ? a.studentIds : [];
-    const matchName = TARGETS.some((t) => email.includes(t));
-    const matchLinked = ids.some((id) => matches.some((m) => m.id === id));
-    if (matchName || matchLinked) {
-      console.log(`  ${d.id}  role=${a.role} active=${a.active} source=${a.source || ""} studentIds=${JSON.stringify(ids)}`);
-    }
-  });
+  console.log("\n========== ALL STUDENTS WITH ANY SUBMITTED WORK ==========");
+  for (const r of withWork) {
+    console.log(`  ${r.name} [${r.id}] — ${r.totalWs} worksheet-submission doc(s), ${r.totalAnswered} answered questions; orphanAids=${r.orphanAids.length}`);
+  }
 
-  console.log("\n=== DONE (read-only, nothing written) ===");
+  console.log("\n========== DETAIL: AFFECTED STUDENTS ==========");
+  for (const r of detail) {
+    console.log("──────────────────────────────────────────────");
+    console.log(`${r.name} [${r.id}] email=${r.email} deleted=${r.deleted} lastSyncedFromWise=${r.lastSyncedFromWise}`);
+    console.log(`  assignments array aids (${r.arrAids.length}): ${r.arrAids.join(", ") || "(empty)"}`);
+    const subAids = Object.keys(r.perWsByAid);
+    console.log(`  assignment subcollections with work (${subAids.length}): ${subAids.join(", ") || "(none)"}`);
+    for (const aid of subAids) {
+      const inArray = r.arrAids.includes(aid);
+      console.log(`     aid=${aid} ${inArray ? "(in array)" : "*** ORPHANED (not in array) ***"}`);
+      (r.perWsByAid[aid] || []).forEach((w) => console.log(`        - wsId=${w.wsId} status=${w.status} answered=${w.answered} score=${w.score} submittedAt=${w.submittedAt} updatedAt=${w.updatedAt}`));
+    }
+    if (r.legacy.length) { console.log(`  legacy submissions (${r.legacy.length}):`); r.legacy.forEach((l) => console.log(`     - subId=${l.id} aid=${l.aid} status=${l.status} responses=${l.responses} score=${l.score}`)); }
+  }
+
+  console.log("\n=== DONE (read-only) ===");
   process.exit(0);
 })().catch((e) => { console.error("INVESTIGATE ERROR:", e); process.exit(1); });
