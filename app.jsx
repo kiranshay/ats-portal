@@ -2982,6 +2982,14 @@ function AppInner({authUser, onSignOut, currentUserEntry}){
   // snapshots against the latest local state without going stale.
   const _studentsRef = useRef([]);
   useEffect(()=>{ _studentsRef.current = students; }, [students]);
+  // Session 18C v40: DATA-LOSS FIX. Map of studentId -> JSON of the doc we
+  // last KNOW is in Firestore (from a listener snapshot or our own commit).
+  // The write effect only re-writes students whose serialized content
+  // differs from this. That eliminates the clobber where editing ONE
+  // student rewrote the FULL roster from possibly-stale local state and
+  // wiped assignments other sessions had just added. See the write effect.
+  const _syncedJsonById = useRef(new Map());
+  const _docJson = (s) => { try { const { notes, ...rest } = s || {}; return JSON.stringify(rest); } catch { return ""; } };
 
   // ── Firestore real-time sync (Phase 2 — per-student docs + legacy blob) ──
   // Two listeners: /students is authoritative for student rows; psm-data/main
@@ -3022,6 +3030,12 @@ function AppInner({authUser, onSignOut, currentUserEntry}){
       //   2. Defer the _fromFirestore.current=false reset to a macrotask
       //      so the write effect (which runs after commit but BEFORE
       //      macrotask queue) still sees true and bails.
+      // Session 18C v40: record server truth for EVERY doc in the snapshot
+      // BEFORE any early-return, so the write effect's change-detection is
+      // always comparing against the latest known-in-Firestore content.
+      try{
+        for(const s of next){ if(s && s.id) _syncedJsonById.current.set(s.id, _docJson(s)); }
+      } catch { /**/ }
       try{
         const prev = _studentsRef.current || [];
         const prevJson = JSON.stringify(prev);
@@ -3087,17 +3101,36 @@ function AppInner({authUser, onSignOut, currentUserEntry}){
     _studentsBatchTimer = setTimeout(()=>{
       const db = window.db;
       if(!db) return;
+      // Session 18C v40: DATA-LOSS FIX. Only write students whose content
+      // actually CHANGED vs the last version we know is in Firestore.
+      // Previously this did batch.set() on EVERY student on every edit —
+      // a full-doc overwrite of the whole roster from local state. If this
+      // tab's copy of another student was stale (e.g. a PSM another
+      // session/the Wise post had just added), that student's assignments
+      // got wiped. Now an edit to one student writes ONLY that student;
+      // untouched students match _syncedJsonById and are skipped, so they
+      // can never be clobbered by a stale bulk write. Reads from the ref
+      // (latest local), not the effect closure, so a late-firing timer
+      // can't write stale data either.
+      const cur = _studentsRef.current || [];
       const batch = db.batch();
-      students.forEach(s=>{
+      const willWrite = [];
+      cur.forEach(s=>{
         if(!s || !s.id) return;
+        const json = _docJson(s);
+        if(_syncedJsonById.current.get(s.id) === json) return; // unchanged in FS — skip
         // Strip `notes` before writing — notes live in /_private/info
         // and would bleed tutor-only data into the student-readable doc.
         const { notes, ...rest } = s;
         batch.set(db.collection("students").doc(s.id), rest);
+        willWrite.push([s.id, json]);
       });
-      batch.commit().catch(e=>console.warn("[Firestore] students batch error:", e));
+      if(willWrite.length === 0) return; // nothing genuinely changed
+      batch.commit()
+        .then(()=>{ willWrite.forEach(([id, json])=> _syncedJsonById.current.set(id, json)); })
+        .catch(e=>console.warn("[Firestore] students batch error:", e));
 
-      if(DUAL_WRITE_GRACE) fsWrite({students});
+      if(DUAL_WRITE_GRACE) fsWrite({students: cur});
     }, 800);
   },[students]);
 
