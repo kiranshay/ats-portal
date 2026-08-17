@@ -511,6 +511,96 @@ exports.assignToWise = onCall(
   }
 );
 
+// ── assignPassTracker (Session 18C v41) ──────────────────────────────────
+// Tutor-only. Creates a Session Pass Tracker for the student in a dedicated
+// subcollection (students/{sid}/passTrackers/{ptId}) — deliberately NOT in
+// the student-doc assignments array, so it can't be touched by the full-doc
+// overwrite that caused prior data loss. Snapshots the student's past
+// (non-pre-assigned) sessions so the review matrix stays stable, computes
+// the next pass number (1, 2, 3…), and best-effort posts a Wise reminder to
+// complete it + review their OneNote notebook. Returns pass metadata.
+exports.assignPassTracker = onCall(
+  { region: "us-central1", secrets: ALL_WISE_SECRETS, maxInstances: 5, timeoutSeconds: 60 },
+  async (request) => {
+    await verifyCallerIsTutor(request);
+    const { studentId } = request.data || {};
+    if (!studentId || typeof studentId !== "string") {
+      throw new HttpsError("invalid-argument", "studentId is required.");
+    }
+    const db = admin.firestore();
+    const studentRef = db.collection("students").doc(studentId);
+    const studentSnap = await studentRef.get();
+    if (!studentSnap.exists) throw new HttpsError("not-found", `Student ${studentId} not found.`);
+    const student = studentSnap.data() || {};
+
+    // Snapshot past real sessions (newest first), with their worksheet list.
+    const sessions = (Array.isArray(student.assignments) ? student.assignments : [])
+      .filter((a) => a && !a.deleted && !a.preAssigned)
+      .map((a) => ({
+        aid: a.id,
+        date: a.date || a.dateAssigned || "",
+        worksheets: (Array.isArray(a.worksheets) ? a.worksheets : [])
+          .filter((w) => w && !w.deleted)
+          .map((w) => ({ id: w.id, title: w.title || "", subject: w.subject || "", domain: w.domain || "", difficulty: w.difficulty || "" })),
+      }))
+      .sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
+
+    // Next pass number from existing trackers.
+    const ptCol = studentRef.collection("passTrackers");
+    const existing = await ptCol.get();
+    let maxPass = 0;
+    existing.forEach((d) => { const n = Number((d.data() || {}).passNumber) || 0; if (n > maxPass) maxPass = n; });
+    const passNumber = maxPass + 1;
+
+    const callerEmail = (request.auth && request.auth.token && request.auth.token.email) || "";
+    const ptRef = ptCol.doc();
+    await ptRef.set({
+      passNumber,
+      status: "assigned",
+      assignedAt: admin.firestore.FieldValue.serverTimestamp(),
+      assignedBy: callerEmail,
+      sessions,
+      bySession: {},
+    });
+
+    // Best-effort Wise post — never fail the assignment on a Wise hiccup.
+    let wisePosted = false, wiseError = null;
+    try {
+      const cfg = wiseConfig();
+      const writeEnabled = WISE_WRITE_ENABLED.value() === true;
+      let classId;
+      if (!writeEnabled) {
+        classId = (DEV_TEST_CLASS_ID.value() || "").trim();
+        if (!classId) throw new Error("dev mode without DEV_TEST_CLASS_ID");
+      } else if (student.wiseClassId) {
+        classId = student.wiseClassId;
+      } else {
+        const recipient = await resolveRecipient(cfg, student);
+        if (recipient.mode === "real" && !student.wiseUserId) await studentRef.update({ wiseUserId: recipient.wiseUserId });
+        classId = await resolveClassForStudent(cfg, recipient.wiseUserId);
+        if (classId) await studentRef.update({ wiseClassId: classId });
+      }
+      if (!classId) throw new Error("no Wise class for student");
+      const portalUrl = (APP_BASE_URL.value() || "").replace(/\/+$/, "");
+      const description = [
+        `A <b>Session Pass Tracker</b> has been assigned to you. Please complete it in the portal.`,
+        ``,
+        `Go through each of your past sessions: review your work and your <b>OneNote notebook</b> (in Wise under <b>Content → Getting Started Module</b>), rate your overall confidence in the material for that session (1–5), leave notes, and flag any worksheets you want to review again — especially anything you'd rate a 3 or below (and 4s as needed).`,
+        ``,
+        `<b>Portal Link:</b> ${portalUrl}`,
+      ].join("\n");
+      await createDiscussion(cfg, classId, { title: `Session Pass Tracker — Pass ${passNumber}`, description });
+      wisePosted = true;
+    } catch (e) {
+      wiseError = (e && e.message) || String(e);
+      logger.warn("assignPassTracker: Wise post skipped", { studentId, passNumber, wiseError });
+    }
+
+    logger.info("assignPassTracker: created", { studentId, passNumber, sessionCount: sessions.length, wisePosted });
+    return { ok: true, passNumber, sessionCount: sessions.length, wisePosted, wiseError };
+  }
+);
+
 // ── listClassSections (temporary, admin-only, for section ID lookup) ─────
 exports.listClassSections = onCall(
   { region: "us-central1", secrets: ALL_WISE_SECRETS, maxInstances: 1 },

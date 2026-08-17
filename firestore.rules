@@ -158,6 +158,25 @@ service cloud.firestore {
         allow write:  if isTutorOrAdmin();
         allow delete: if isTutorOrAdmin();
       }
+
+      // ── Session Pass Trackers (Session 18C v41) ──────────────────────
+      // students/{sid}/passTrackers/{ptId}. Created by the assignPassTracker
+      // callable (Admin SDK, bypasses rules). The linked student fills their
+      // responses: they may update only bySession + the submitted lifecycle
+      // fields, and may not alter passNumber/sessions/assignedAt. Tutor/admin
+      // have full access. Same shape of guard as worksheetSubmissions.
+      match /passTrackers/{ptId} {
+        allow read: if canReadStudent(studentId);
+
+        allow update: if isLinkedToStudent(studentId)
+          && resource.data.status == 'assigned'
+          && request.resource.data.status in ['assigned', 'submitted']
+          && request.resource.data.diff(resource.data).affectedKeys()
+               .hasOnly(['bySession', 'status', 'submittedAt', 'updatedAt']);
+
+        allow write:  if isTutorOrAdmin();
+        allow delete: if isTutorOrAdmin();
+      }
     }
 
   }

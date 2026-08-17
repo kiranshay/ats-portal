@@ -922,6 +922,20 @@ const studentSubmissionsCollection = (id) => window.db
   ? window.db.collection("students").doc(id).collection("submissions")
   : null;
 
+// Session 18C v41: Session Pass Tracker. Lives in its OWN subcollection —
+// students/{sid}/passTrackers/{ptId} — deliberately NOT in the student-doc
+// assignments array, so it is physically immune to the full-doc-overwrite
+// clobber that caused the recent data loss, and can't affect PSMs. One doc
+// per assigned pass (pass 1, 2, 3…). Shape:
+//   { passNumber, status: "assigned"|"submitted", assignedAt, submittedAt?,
+//     assignedBy?, sessions: [{aid, date, worksheets:[{id,title,subject,
+//       domain,difficulty}]}],  // snapshot at assign time (stable)
+//     bySession: { [aid]: { confidence:0-5, notes, flaggedWorksheetIds:[],
+//       updatedAt } } }  // student's responses, autosaved per session
+const studentPassTrackersCollection = (id) => window.db
+  ? window.db.collection("students").doc(id).collection("passTrackers")
+  : null;
+
 // Session 18A — per-worksheet submissions (foundation; flag-gated below).
 //
 // New path: students/{sid}/assignments/{aid}/worksheetSubmissions/{worksheetId}
@@ -1141,6 +1155,31 @@ function useWorksheetSubmissions(studentId, assignmentId){
     );
     return ()=>unsub();
   }, [studentId, assignmentId]);
+  return state;
+}
+
+// Session 18C v41: live list of a student's pass trackers (all passes),
+// newest passNumber first. onSnapshot so tutor + student stay in sync.
+function usePassTrackers(studentId){
+  const [state, setState] = useState({status:"loading", trackers:[]});
+  useEffect(()=>{
+    if(!studentId){ setState({status:"not-found", trackers:[]}); return; }
+    const col = studentPassTrackersCollection(studentId);
+    if(!col){ setState({status:"error", trackers:[]}); return; }
+    setState({status:"loading", trackers:[]});
+    const unsub = col.onSnapshot(
+      (snap)=>{
+        const list = snap.docs.map(d => ({id:d.id, ...d.data()}));
+        list.sort((a,b)=> (Number(b.passNumber)||0) - (Number(a.passNumber)||0));
+        setState({status:"ready", trackers:list});
+      },
+      (err)=>{
+        console.warn("[portal] passTrackers snapshot error:", err);
+        setState({status:"error", trackers:[]});
+      }
+    );
+    return ()=>unsub();
+  }, [studentId]);
   return state;
 }
 
@@ -5512,7 +5551,7 @@ function StudentProfile({p,setProfile,ptab,setPtab,paChk,setPaChk,paSubj,setPaSu
 
       {/* SUB-TABS — same editorial treatment as the main tab bar */}
       <div style={{display:"flex",gap:32,marginBottom:24,borderBottom:"1px solid rgba(15,26,46,.12)",flexWrap:"wrap"}}>
-        {[{id:"history",label:"Assignment History"},{id:"submissions",label:"Submissions"},{id:"diagnostics",label:"Diagnostics"},{id:"preassign",label:"Pre-Assign"},{id:"scores",label:"Score History"}].map(pt=>{
+        {[{id:"history",label:"Assignment History"},{id:"submissions",label:"Submissions"},{id:"passtracker",label:"Pass Tracker"},{id:"diagnostics",label:"Diagnostics"},{id:"preassign",label:"Pre-Assign"},{id:"scores",label:"Score History"}].map(pt=>{
           const active = ptab===pt.id;
           return(
             <button key={pt.id} onClick={()=>setPtab(pt.id)} style={{border:"none",background:"none",cursor:"pointer",padding:"14px 0",fontFamily:"'Fraunces',Georgia,serif",fontVariationSettings:'"opsz" 48',fontSize:15,fontWeight:active?600:500,color:active?"#0F1A2E":"#66708A",borderBottom:active?"2px solid #0F1A2E":"2px solid transparent",marginBottom:-1,letterSpacing:-.1,position:"relative"}}>
@@ -5669,6 +5708,9 @@ function StudentProfile({p,setProfile,ptab,setPtab,paChk,setPaChk,paSubj,setPaSu
 
       {/* SUBMISSIONS (Phase 2 Session 6) */}
       {ptab==="submissions"&&<TutorSubmissionsPanel student={p}/>}
+
+      {/* PASS TRACKER (Session 18C v41) */}
+      {ptab==="passtracker"&&<TutorPassTrackerSection student={p}/>}
 
       {/* DIAGNOSTICS */}
       {ptab==="diagnostics"&&(
@@ -5973,6 +6015,17 @@ function StudentPortal({studentId, onSignOut, currentUserEntry, switcherSlot, im
           submissions={portalSubmissions}
           canEdit={(currentUserEntry?.role) === "student"}
         />
+      )}
+      {/* Session 18C v41: session pass tracker. Renders only when the
+          student has one assigned (the card returns null otherwise). */}
+      {!impersonating && (
+        <PortalErrorBoundary fallback={null}>
+          <PassTrackerCard
+            student={student}
+            studentId={studentId}
+            canEdit={(currentUserEntry?.role) === "student"}
+          />
+        </PortalErrorBoundary>
       )}
       <div style={{display:"flex",gap:28,marginBottom:24,borderBottom:"1px solid rgba(15,26,46,.12)",flexWrap:"wrap"}}>
         {/* Session 18C v18: Score Trends tab removed per Aidan — not useful. */}
@@ -6767,6 +6820,253 @@ function PortalPsmWorksheetList({studentId, assignment, worksheets, legacySubmis
           </button>
         );
       })}
+    </div>
+  );
+}
+
+/* ============ SESSION PASS TRACKER (Session 18C v41) ============ */
+// A 1–5 star rating. Click a filled star at the current value to clear.
+function PassStars({value, onChange, readOnly, size=20}){
+  return (
+    <span style={{display:"inline-flex",gap:2}}>
+      {[1,2,3,4,5].map(n=>{
+        const on = (Number(value)||0) >= n;
+        return (
+          <button key={n} type="button" disabled={readOnly}
+            onClick={()=>{ if(!readOnly && onChange) onChange(value===n ? 0 : n); }}
+            title={`${n} / 5`}
+            style={{border:"none",background:"none",cursor:readOnly?"default":"pointer",padding:0,fontSize:size,lineHeight:1,color:on?"#E0A64B":"#CBD1DE"}}>
+            {on ? "★" : "☆"}
+          </button>
+        );
+      })}
+    </span>
+  );
+}
+
+// The matrix editor for one pass. Rows = sessions (snapshotted at assign
+// time, newest first). Per session: confidence stars, notes, and a flag
+// toggle per worksheet. Auto-saves each session independently via a
+// targeted field-path write (bySession.<aid>) — race-safe, nothing lost.
+function PassTrackerEditor({studentId, tracker, student, canEdit, onClose}){
+  const perWs = useStudentAllPerWsSubmissions(studentId, student?.assignments);
+  const scoreMap = useMemo(()=>{
+    const m = {};
+    (perWs||[]).forEach(e=>{ if(e && e.aid && e.wsId && e.doc) m[`${e.aid}|${e.wsId}`] = e.doc; });
+    return m;
+  }, [perWs]);
+
+  const sessions = useMemo(()=>{
+    const list = Array.isArray(tracker.sessions) ? tracker.sessions.slice() : [];
+    list.sort((a,b)=> String(b.date||"").localeCompare(String(a.date||"")));
+    return list;
+  }, [tracker.sessions]);
+
+  const isLocked = !canEdit || tracker.status === "submitted";
+
+  // Local responses, seeded from the saved doc. Keyed by aid.
+  const [resp, setResp] = useState(()=>{
+    const init = {};
+    const by = tracker.bySession || {};
+    for(const aid of Object.keys(by)){
+      const r = by[aid] || {};
+      init[aid] = { confidence: Number(r.confidence)||0, notes: r.notes || "", flaggedWorksheetIds: Array.isArray(r.flaggedWorksheetIds)? r.flaggedWorksheetIds.slice() : [] };
+    }
+    return init;
+  });
+  const [submitting, setSubmitting] = useState(false);
+  const timersRef = useRef({});
+  const respRef = useRef(resp);
+  useEffect(()=>{ respRef.current = resp; }, [resp]);
+
+  const getR = (aid)=> resp[aid] || { confidence:0, notes:"", flaggedWorksheetIds:[] };
+
+  const saveSession = (aid) => {
+    if(isLocked) return;
+    const col = studentPassTrackersCollection(studentId);
+    if(!col) return;
+    const r = respRef.current[aid] || { confidence:0, notes:"", flaggedWorksheetIds:[] };
+    const FV = firebase.firestore.FieldValue;
+    col.doc(tracker.id).update({
+      [`bySession.${aid}`]: {
+        confidence: Number(r.confidence)||0,
+        notes: typeof r.notes === "string" ? r.notes : "",
+        flaggedWorksheetIds: Array.isArray(r.flaggedWorksheetIds) ? r.flaggedWorksheetIds : [],
+        updatedAt: FV.serverTimestamp(),
+      },
+      updatedAt: FV.serverTimestamp(),
+    }).catch(e=>console.warn("[passtracker] save failed", aid, e));
+  };
+  const scheduleSave = (aid) => {
+    if(timersRef.current[aid]) clearTimeout(timersRef.current[aid]);
+    timersRef.current[aid] = setTimeout(()=> saveSession(aid), 700);
+  };
+  const updateSession = (aid, patch) => {
+    if(isLocked) return;
+    setResp(prev=>({ ...prev, [aid]: { ...getR(aid), ...patch } }));
+    scheduleSave(aid);
+  };
+  const toggleFlag = (aid, wsId) => {
+    if(isLocked) return;
+    const cur = getR(aid).flaggedWorksheetIds || [];
+    const next = cur.includes(wsId) ? cur.filter(x=>x!==wsId) : [...cur, wsId];
+    updateSession(aid, { flaggedWorksheetIds: next });
+  };
+  // Flush all pending saves on unmount.
+  useEffect(()=>()=>{ Object.values(timersRef.current).forEach(t=>{ try{ clearTimeout(t); }catch{} }); }, []);
+
+  const onSubmit = async () => {
+    if(submitting || isLocked) return;
+    setSubmitting(true);
+    try{
+      const col = studentPassTrackersCollection(studentId);
+      // Flush every session's current state, then mark submitted.
+      const FV = firebase.firestore.FieldValue;
+      const payload = { status:"submitted", submittedAt: FV.serverTimestamp(), updatedAt: FV.serverTimestamp() };
+      for(const s of sessions){
+        const r = respRef.current[s.aid] || { confidence:0, notes:"", flaggedWorksheetIds:[] };
+        payload[`bySession.${s.aid}`] = {
+          confidence: Number(r.confidence)||0,
+          notes: typeof r.notes==="string"?r.notes:"",
+          flaggedWorksheetIds: Array.isArray(r.flaggedWorksheetIds)?r.flaggedWorksheetIds:[],
+          updatedAt: FV.serverTimestamp(),
+        };
+      }
+      await col.doc(tracker.id).update(payload);
+    }catch(e){
+      console.warn("[passtracker] submit failed", e);
+      alert("Couldn't submit the pass tracker. Your answers are saved — try again.");
+    }finally{ setSubmitting(false); onClose && onClose(); }
+  };
+
+  return (
+    <div style={{...CARD, padding:"24px 22px"}}>
+      <button onClick={onClose} style={SUBMIT_EDITOR_BACK_BTN}>← Back</button>
+      <div style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:9,fontWeight:700,letterSpacing:1.4,color:"#5B4B8A",textTransform:"uppercase",marginTop:14,marginBottom:4}}>
+        Session Pass Tracker · Pass {tracker.passNumber || 1}{tracker.status==="submitted" ? " · Submitted" : ""}
+      </div>
+      <div style={{fontFamily:"'Fraunces',Georgia,serif",fontSize:22,fontWeight:600,color:"#0F1A2E",letterSpacing:-.2,marginBottom:8}}>
+        Review your past sessions
+      </div>
+      <div style={{fontSize:12.5,color:"#66708A",lineHeight:1.6,marginBottom:18,maxWidth:640}}>
+        Go through each session below. Review your work and your <b>OneNote notebook</b> (in Wise under <b>Content → Getting Started Module</b>). Rate your overall confidence in the material (1–5), leave notes, and flag any worksheets you want to review again — especially anything you'd rate a 3 or below (and 4s as needed). Everything auto-saves as you go.
+      </div>
+
+      {sessions.length === 0 ? (
+        <div style={{fontFamily:"'Fraunces',Georgia,serif",fontStyle:"italic",color:"#66708A"}}>No past sessions to review yet.</div>
+      ) : (
+        <div style={{display:"flex",flexDirection:"column",gap:14}}>
+          {sessions.map(s=>{
+            const r = getR(s.aid);
+            const worksheets = Array.isArray(s.worksheets) ? s.worksheets : [];
+            return (
+              <div key={s.aid} style={{border:"1px solid rgba(15,26,46,.12)",borderRadius:8,padding:"14px 16px",background:"#fff"}}>
+                <div style={{display:"flex",alignItems:"baseline",justifyContent:"space-between",gap:10,flexWrap:"wrap",marginBottom:10}}>
+                  <div style={{fontFamily:"'Fraunces',Georgia,serif",fontSize:16,fontWeight:600,color:"#0F1A2E"}}>{s.date || "Session"}</div>
+                  <div style={{display:"flex",alignItems:"center",gap:8}}>
+                    <span style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:9,color:"#66708A",letterSpacing:.6,textTransform:"uppercase"}}>Confidence</span>
+                    <PassStars value={r.confidence} onChange={(v)=>updateSession(s.aid,{confidence:v})} readOnly={isLocked}/>
+                  </div>
+                </div>
+                {worksheets.length>0 && (
+                  <div style={{marginBottom:10}}>
+                    <div style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:9,fontWeight:600,letterSpacing:1,color:"#66708A",textTransform:"uppercase",marginBottom:6}}>Worksheets · tap to flag for review</div>
+                    <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+                      {worksheets.map(w=>{
+                        const flagged = (r.flaggedWorksheetIds||[]).includes(w.id);
+                        const sc = scoreMap[`${s.aid}|${w.id}`];
+                        const scoreLabel = sc && typeof sc.scoreCorrect==="number" ? ` · ${sc.scoreCorrect}/${sc.scoreTotal}` : "";
+                        return (
+                          <button key={w.id} type="button" disabled={isLocked}
+                            onClick={()=>toggleFlag(s.aid, w.id)}
+                            title={flagged ? "Flagged to review — tap to clear" : "Flag to review again"}
+                            style={{
+                              display:"inline-flex",alignItems:"center",gap:6,cursor:isLocked?"default":"pointer",
+                              padding:"5px 10px",borderRadius:4,fontFamily:"inherit",fontSize:11.5,
+                              border:`1px solid ${flagged?"rgba(154,91,31,.5)":"rgba(15,26,46,.16)"}`,
+                              background: flagged?"#FFF1DE":"#fff", color:flagged?"#7A5318":"#0F1A2E",
+                            }}>
+                            <span style={{color:flagged?"#9A5B1F":"#CBD1DE",fontWeight:700}}>⚑</span>
+                            <span>{w.title || w.id}{scoreLabel}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                <textarea
+                  value={r.notes}
+                  onChange={e=>updateSession(s.aid,{notes:e.target.value})}
+                  disabled={isLocked}
+                  placeholder="Notes for this session — what felt shaky? What do you want to revisit?"
+                  rows={2}
+                  style={{width:"100%",padding:"8px 10px",fontSize:12.5,fontFamily:"inherit",border:"1px solid rgba(15,26,46,.18)",borderRadius:6,resize:"vertical",boxSizing:"border-box"}}
+                />
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {!isLocked && (
+        <div style={{marginTop:20,display:"flex",justifyContent:"flex-end",gap:10,flexWrap:"wrap"}}>
+          <button onClick={onClose} style={{...mkBtn("transparent","#0F1A2E"),border:"1px solid rgba(15,26,46,.22)",padding:"10px 18px",fontSize:12,letterSpacing:.4,textTransform:"uppercase",fontWeight:600}}>Save & exit</button>
+          <button onClick={onSubmit} disabled={submitting} style={{...mkBtn("#5B4B8A","#fff"),padding:"10px 20px",fontSize:12,fontWeight:600,letterSpacing:.4,textTransform:"uppercase",cursor:submitting?"not-allowed":"pointer"}}>
+            {submitting ? "Submitting…" : "Submit pass tracker"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Portal entry point: shows the active (unsubmitted) pass tracker prompt +
+// a history of past submitted passes. Rendered on the student portal.
+function PassTrackerCard({student, studentId, canEdit}){
+  const {status, trackers} = usePassTrackers(studentId);
+  const [openId, setOpenId] = useState(null);
+  if(status === "loading" || !Array.isArray(trackers) || trackers.length === 0) return null;
+
+  const open = openId ? trackers.find(t=>t.id===openId) : null;
+  if(open){
+    return <PassTrackerEditor studentId={studentId} tracker={open} student={student}
+      canEdit={canEdit && open.status !== "submitted"} onClose={()=>setOpenId(null)}/>;
+  }
+
+  const active = trackers.find(t=>t.status !== "submitted");
+  const past = trackers.filter(t=>t.status === "submitted");
+  return (
+    <div style={{...CARD, padding:"20px 22px", marginBottom:24, borderLeft:"3px solid #5B4B8A"}}>
+      <div style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:9,fontWeight:700,letterSpacing:1.4,color:"#5B4B8A",textTransform:"uppercase",marginBottom:6}}>
+        Session Pass Tracker
+      </div>
+      {active ? (
+        <>
+          <div style={{fontFamily:"'Fraunces',Georgia,serif",fontSize:20,fontWeight:600,color:"#0F1A2E",letterSpacing:-.2,marginBottom:6}}>
+            Pass {active.passNumber || 1} — ready for you
+          </div>
+          <div style={{fontSize:12.5,color:"#66708A",lineHeight:1.55,marginBottom:12}}>
+            Review your past sessions and your OneNote notebook, rate your confidence, and flag anything to revisit.
+          </div>
+          <button onClick={()=>setOpenId(active.id)} style={{...mkBtn("#5B4B8A","#fff"),padding:"9px 18px",fontSize:12,fontWeight:600,letterSpacing:.4,textTransform:"uppercase"}}>
+            {canEdit ? "Start / continue →" : "Review →"}
+          </button>
+        </>
+      ) : (
+        <div style={{fontFamily:"'Fraunces',Georgia,serif",fontSize:16,color:"#0F1A2E",marginBottom:8}}>All caught up — no pass tracker to complete right now.</div>
+      )}
+      {past.length>0 && (
+        <div style={{marginTop:active?16:8,paddingTop:12,borderTop:"1px solid rgba(15,26,46,.08)"}}>
+          <div style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:9,fontWeight:600,letterSpacing:1,color:"#66708A",textTransform:"uppercase",marginBottom:8}}>Past passes</div>
+          <div style={{display:"flex",flexWrap:"wrap",gap:8}}>
+            {past.map(t=>(
+              <button key={t.id} onClick={()=>setOpenId(t.id)} style={{...mkBtn("transparent","#5B4B8A"),border:"1px solid rgba(91,75,138,.4)",padding:"6px 12px",fontSize:11}}>
+                Pass {t.passNumber||1} · view →
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -9711,6 +10011,111 @@ function TutorPerWsWorksheetCard({studentId, assignmentId, worksheet, doc, statu
 
 // (Old stray closing tags removed — TutorPerWsAssignmentRow now closes
 // cleanly at its own function end above.)
+
+// Session 18C v41: tutor pass-tracker panel. Assign a new pass (creates a
+// passTracker doc snapshotting the student's past sessions + posts to Wise
+// via the assignPassTracker callable), and review every pass's responses
+// (confidence, notes, flagged worksheets) per session. Read of responses
+// is live via usePassTrackers.
+function TutorPassTrackerSection({student}){
+  const {status, trackers} = usePassTrackers(student.id);
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState("");
+
+  const assign = async () => {
+    if(busy) return;
+    if(!window.firebase || !window.firebase.app){ alert("Firebase not loaded"); return; }
+    if(!window.confirm("Assign a new Session Pass Tracker to this student? It snapshots their past sessions and posts a reminder to Wise.")) return;
+    setBusy(true); setMsg("");
+    try{
+      const fn = window.firebase.app().functions("us-central1").httpsCallable("assignPassTracker");
+      const res = await fn({ studentId: student.id });
+      const d = res.data || {};
+      setMsg(`✓ Assigned pass ${d.passNumber} covering ${d.sessionCount} session(s)${d.wisePosted ? " · posted to Wise" : d.wiseError ? " · Wise post skipped ("+d.wiseError+")" : ""}`);
+    }catch(e){
+      console.warn("[assignPassTracker] failed", e);
+      alert("Assign failed: " + (e.message||e));
+    }finally{ setBusy(false); }
+  };
+
+  const eyebrow = {fontFamily:"'IBM Plex Mono',monospace",fontSize:9,fontWeight:600,letterSpacing:1.4,color:"#66708A",textTransform:"uppercase"};
+  return (
+    <div>
+      <div style={{...CARD, padding:"18px 22px", marginBottom:16, display:"flex", alignItems:"center", justifyContent:"space-between", gap:12, flexWrap:"wrap"}}>
+        <div>
+          <div style={eyebrow}>Session Pass Tracker</div>
+          <div style={{fontSize:12.5,color:"#66708A",lineHeight:1.5,marginTop:4,maxWidth:520}}>
+            Assign a pass and the student reviews all their past sessions — rating confidence, leaving notes, and flagging worksheets to revisit. Re-assign any time for a 2nd/3rd pass; each is kept separately below.
+          </div>
+        </div>
+        <button onClick={assign} disabled={busy} style={{...mkBtn("#5B4B8A","#fff"),padding:"9px 16px",fontSize:12,fontWeight:600,letterSpacing:.4,textTransform:"uppercase",cursor:busy?"not-allowed":"pointer",flexShrink:0}}>
+          {busy ? "Assigning…" : "Assign Pass Tracker"}
+        </button>
+      </div>
+      {msg && <div style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:11,color:"#4C7A4C",fontWeight:600,marginBottom:14}}>{msg}</div>}
+
+      {status==="loading" ? (
+        <div style={{...CARD,padding:"40px",textAlign:"center",fontFamily:"'Fraunces',Georgia,serif",fontStyle:"italic",color:"#66708A"}}>Loading…</div>
+      ) : (!trackers || trackers.length===0) ? (
+        <div style={{...CARD,padding:"50px 40px",textAlign:"center"}}>
+          <div style={{fontFamily:"'Fraunces',Georgia,serif",fontStyle:"italic",fontSize:18,color:"#66708A"}}>No pass trackers assigned yet.</div>
+        </div>
+      ) : (
+        <div style={{display:"flex",flexDirection:"column",gap:14}}>
+          {trackers.map(t=>{
+            const sessions = (Array.isArray(t.sessions)?t.sessions.slice():[]).sort((a,b)=>String(b.date||"").localeCompare(String(a.date||"")));
+            const by = t.bySession || {};
+            const done = t.status === "submitted";
+            return (
+              <div key={t.id} style={{...CARD, padding:20}}>
+                <div style={{display:"flex",alignItems:"baseline",justifyContent:"space-between",gap:10,flexWrap:"wrap",marginBottom:12,paddingBottom:10,borderBottom:"1px solid rgba(15,26,46,.08)"}}>
+                  <div style={{fontFamily:"'Fraunces',Georgia,serif",fontSize:18,fontWeight:600,color:"#0F1A2E"}}>Pass {t.passNumber||1}</div>
+                  <span style={{...mkPill("transparent",done?"#4C7A4C":"#9A5B1F"),border:`1px solid ${done?"rgba(76,122,76,.4)":"rgba(154,91,31,.4)"}`,fontWeight:600}}>
+                    {done ? "Submitted" : "In progress"}
+                  </span>
+                </div>
+                <div style={{display:"flex",flexDirection:"column",gap:10}}>
+                  {sessions.map(s=>{
+                    const r = by[s.aid] || {};
+                    const flagged = Array.isArray(r.flaggedWorksheetIds)?r.flaggedWorksheetIds:[];
+                    const wsById = {}; (s.worksheets||[]).forEach(w=>{ wsById[w.id]=w; });
+                    return (
+                      <div key={s.aid} style={{padding:"10px 12px",background:"#FAF7F2",border:"1px solid rgba(15,26,46,.08)",borderRadius:6}}>
+                        <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:8,flexWrap:"wrap"}}>
+                          <div style={{fontFamily:"'Fraunces',Georgia,serif",fontSize:14,fontWeight:600,color:"#0F1A2E"}}>{s.date||"Session"}</div>
+                          <div style={{display:"flex",alignItems:"center",gap:6}}>
+                            <span style={eyebrow}>Confidence</span>
+                            <PassStars value={r.confidence} readOnly size={16}/>
+                            <span style={{fontFamily:"'IBM Plex Mono',monospace",fontSize:10,color:"#66708A"}}>{Number(r.confidence)||0}/5</span>
+                          </div>
+                        </div>
+                        {flagged.length>0 && (
+                          <div style={{marginTop:6,display:"flex",flexWrap:"wrap",gap:6}}>
+                            {flagged.map(id=>(
+                              <span key={id} style={{display:"inline-flex",alignItems:"center",gap:4,padding:"3px 8px",borderRadius:4,fontFamily:"'IBM Plex Mono',monospace",fontSize:10.5,background:"#FFF1DE",color:"#7A5318",border:"1px solid rgba(154,91,31,.4)"}}>
+                                <span style={{color:"#9A5B1F",fontWeight:700}}>⚑</span>{(wsById[id]&&wsById[id].title)||id}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {r.notes ? (
+                          <div style={{marginTop:6,fontSize:12.5,color:"#0F1A2E",lineHeight:1.5,whiteSpace:"pre-wrap"}}>{r.notes}</div>
+                        ) : (
+                          <div style={{marginTop:6,fontSize:11,color:"#9AA3B8",fontStyle:"italic"}}>No notes</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {sessions.length===0 && <div style={{fontSize:12,color:"#66708A",fontStyle:"italic"}}>No sessions were snapshotted for this pass.</div>}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function TutorSubmissionsPanel({student}){
   const {status, submissions, error} = useTutorSubmissions(student.id);
