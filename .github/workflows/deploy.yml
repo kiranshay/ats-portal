@@ -101,12 +101,15 @@ jobs:
       # as the FIREBASE_TOKEN repo secret makes deploys deterministic. If
       # the secret is unset it's an empty string and firebase-tools falls
       # back to the WIF ADC path (unchanged).
-      - name: Deploy to Firebase Hosting
+      # Session 18C v41: also deploy firestore:rules here so new
+      # subcollection rules (e.g. passTrackers) ship automatically. Rules
+      # are tiny and safe to redeploy every run.
+      - name: Deploy to Firebase Hosting + Firestore rules
         env:
           FIREBASE_TOKEN: ${{ secrets.FIREBASE_TOKEN }}
         run: |
           npx --yes firebase-tools@14 deploy \
-            --only hosting \
+            --only hosting,firestore:rules \
             --project psm-generator \
             --non-interactive
 
