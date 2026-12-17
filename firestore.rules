@@ -96,6 +96,28 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // ── Onboarding Center (Session 19) — admin-only ─────────────────────
+    // Contacts directory (parents / prospects from Wise learner reports)
+    // and the sent-email log that replaced the local Email Center's JSON
+    // files. The log is APPEND-ONLY: the sendOnboardingEmails function
+    // writes it via Admin SDK; the client may only create entries for the
+    // one-time legacy import. No updates or deletes — history is kept.
+    match /onboardingContacts/{contactId} {
+      allow read, write: if isAllowlistAdmin();
+    }
+    match /onboardingEmailLog/{entryId} {
+      allow read:   if isAllowlistAdmin();
+      allow create: if isAllowlistAdmin()
+        && request.resource.data.source == 'legacy-import';
+      allow update, delete: if false;
+    }
+
+    // Server-only secrets/state (Gmail refresh token, OAuth nonce).
+    // Admin SDK only — no client may ever read or write these.
+    match /serverOnly/{docId} {
+      allow read, write: if false;
+    }
+
     // ── Legacy blob ──────────────────────────────────────────────────────
     // Houses customAssignments permanently and mirrors students[] during
     // the DUAL_WRITE_GRACE window. Students/parents never read this doc

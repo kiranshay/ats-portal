@@ -426,6 +426,12 @@ diagnostic = re.sub(
 
 app = open('app.jsx',encoding='utf-8').read()
 
+# Session 19: tutor hub + onboarding center live in hub.jsx (same script
+# scope as app.jsx). The onboarding email templates are the SAME file the
+# Cloud Function renders from, inlined so previews match sent mail exactly.
+hub = open('hub.jsx',encoding='utf-8').read()
+email_templates = open('functions/email_templates.js',encoding='utf-8').read()
+
 # Embed ATS logo as base64 so PDF export has no network dependency.
 logo_b64 = base64.b64encode(open('ats_logo.png','rb').read()).decode('ascii')
 logo_js = f'window.ATS_LOGO_PNG = "data:image/png;base64,{logo_b64}";\n'
@@ -463,7 +469,7 @@ try {
 </html>
 '''
 
-full = shell_head + logo_js + embed + '\n' + diagnostic + '\n' + app + '\n' + shell_tail
+full = shell_head + logo_js + embed + '\n' + diagnostic + '\n' + email_templates + '\n' + app + '\n' + hub + '\n' + shell_tail
 
 # Session 18C v36: write the deployable artifacts into a dedicated `public/`
 # directory and point Firebase Hosting at it. Previously hosting deployed

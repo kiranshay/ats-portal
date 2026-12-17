@@ -1561,3 +1561,8 @@ exports.resetWorksheetSubmission = onCall(
     }
   },
 );
+
+// ── Session 19: Onboarding Center (Gmail send, replaces local Email Center) ──
+// gmailStatus, gmailConnectStart, gmailDisconnect, gmailOAuthCallback,
+// sendOnboardingEmails. See functions/onboarding.js.
+Object.assign(exports, require("./onboarding"));

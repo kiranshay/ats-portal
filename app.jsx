@@ -1473,7 +1473,7 @@ function SignInScreen({onGoogleSignIn, onEmailSignIn, onForgotPassword, onEmailL
       }}>
         <div style={{position:"absolute",top:0,left:0,right:0,height:3,background:"linear-gradient(90deg,var(--brand) 0,var(--brand) 72px,transparent 72px)"}}/>
         <div style={{display:"flex",alignItems:"center",gap:14,marginBottom:28}}>
-          <img src="ats_logo.png" alt="ATS" style={{width:48,height:48,borderRadius:11,boxShadow:"0 0 0 1px var(--rule-strong), 0 6px 16px -8px rgba(0,74,121,.45)"}}/>
+          <img src={window.ATS_LOGO_PNG || "ats_logo.png"} alt="ATS" style={{width:48,height:48,borderRadius:11,boxShadow:"0 0 0 1px var(--rule-strong), 0 6px 16px -8px rgba(0,74,121,.45)"}}/>
           <div>
             <div style={{fontFamily:"var(--font-body)",fontSize:10,fontWeight:600,letterSpacing:"0.18em",textTransform:"uppercase",color:"var(--ink-mute)",marginBottom:4}}>Affordable Tutoring Solutions</div>
             <div style={{fontFamily:"var(--font-display)",fontVariationSettings:"'opsz' 144, 'SOFT' 20",fontWeight:600,fontSize:26,letterSpacing:"-0.02em",lineHeight:1.05,color:"var(--ink)"}}>PSM <em style={{fontStyle:"italic",color:"var(--brand)",fontWeight:500}}>Generator</em></div>
@@ -2128,7 +2128,9 @@ function RoleRouter({authUser, onSignOut, currentUserEntry}){
   // Now: if role is tutor/admin, show the tutor app. Anything else
   // shows a helpful diagnostic screen instead of a blank crash.
   if(role === "tutor" || role === "admin"){
-    return <AppInner authUser={authUser} onSignOut={onSignOut} currentUserEntry={currentUserEntry}/>;
+    // Session 19: tutors/admins land on the ATS Hub (hub.jsx), which
+    // mounts AppInner as the "SAT" program alongside Onboarding etc.
+    return <TutorShell authUser={authUser} onSignOut={onSignOut} currentUserEntry={currentUserEntry}/>;
   }
   // Unrecognized / missing role.
   return (
@@ -2923,7 +2925,7 @@ function AdminsTab({currentUserEntry, students, showToast}){
   );
 }
 
-function AppInner({authUser, onSignOut, currentUserEntry}){
+function AppInner({authUser, onSignOut, currentUserEntry, onHome, active=true}){
   const isAdmin = !!(currentUserEntry && currentUserEntry.role === "admin" && currentUserEntry.active);
   const[tab,setTab]=useState("generator");
   const[students,setStudents]=useState(()=>sLoad("psm_v4",sLoad("psm_v3",[])));
@@ -4088,8 +4090,11 @@ function AppInner({authUser, onSignOut, currentUserEntry}){
   const diagProfile = useMemo(()=>p?.diagnostics?.length?buildDiagnosticProfile(p.diagnostics):null,[p]);
 
   // Global search keyboard shortcut — Cmd/Ctrl+K toggles, Escape closes.
+  const _activeRef = useRef(active);
+  _activeRef.current = active;
   useEffect(()=>{
     const onKey = (e)=>{
+      if(!_activeRef.current) return; // Session 19: hidden behind the hub / another program
       if((e.metaKey||e.ctrlKey) && e.key && e.key.toLowerCase()==="k"){
         e.preventDefault();
         setSearchOpen(o=>!o);
@@ -4546,9 +4551,11 @@ function AppInner({authUser, onSignOut, currentUserEntry}){
       {/* HEADER — editorial wordmark + refined action rail */}
       <div data-psm-header style={{display:"flex",alignItems:"flex-end",justifyContent:"space-between",flexShrink:0,gap:24}}>
         <div data-psm-brand style={{display:"flex",alignItems:"center",gap:16}}>
-          <img src="ats_logo.png" alt="ATS" data-psm-logo/>
+          <img src={window.ATS_LOGO_PNG || "ats_logo.png"} alt="ATS" data-psm-logo/>
           <div style={{display:"flex",flexDirection:"column"}}>
-            <div data-psm-eyebrow>Affordable Tutoring Solutions · Est. 2023</div>
+            {onHome
+              ? <button onClick={onHome} title="Back to the ATS Hub" data-psm-eyebrow style={{background:"none",border:"none",padding:0,cursor:"pointer",textAlign:"left",color:"var(--brand)",font:"inherit"}}>← ATS Hub</button>
+              : <div data-psm-eyebrow>Affordable Tutoring Solutions · Est. 2023</div>}
             <div data-psm-title>SAT Student <em>Portal</em></div>
           </div>
         </div>

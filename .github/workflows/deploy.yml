@@ -49,6 +49,12 @@ jobs:
       - name: Parse app.jsx (JSX syntax check)
         run: npx --yes esbuild@0.24.0 app.jsx --jsx=transform --jsx-factory=React.createElement --jsx-fragment=React.Fragment --log-level=error > /dev/null
 
+      - name: Parse hub.jsx + email templates (JSX/JS syntax check)
+        run: |
+          npx --yes esbuild@0.24.0 hub.jsx --jsx=transform --jsx-factory=React.createElement --jsx-fragment=React.Fragment --log-level=error > /dev/null
+          npx --yes esbuild@0.24.0 functions/email_templates.js --log-level=error > /dev/null
+          node -e "const t=require('./functions/email_templates.js');for(const id of Object.keys(t.TEMPLATES)){if(t.renderTemplate(id,{}).length<2000)throw new Error('template '+id+' rendered too short')}"
+
       - name: Parse embed.js (JS syntax check)
         run: npx --yes esbuild@0.24.0 embed.js --log-level=error > /dev/null
 
